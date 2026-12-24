@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""
+codex-repoint-watch —— 监听 cc-switch 的供应商切换，自动重指历史会话。
+（跨平台：Linux / Windows 通用）
+
+原理：
+  cc-switch 每次切换供应商都会重写 ~/.codex/config.toml。
+  本守护每 1.5s 检查一次该文件哈希；变化后防抖 4s（等 cc-switch
+  把 config.toml / auth.json / 模型目录全部写完），解析出
+  (model_provider, base_url, model) 三元组；与上次不同才触发
+  `codex-repoint --auto`。
+
+  repoint 自身还有第二道闸：目标模型先在线校验、计划为空则
+  完全不碰桌面端。所以误触发也无副作用。
+
+日志：~/.codex/repoint-watch.log
+Linux   ：systemctl --user enable --now codex-repoint-watch
+Windows ：install.ps1 会把本脚本注册到「启动」文件夹（pythonw 无窗口运行）
+手动前台运行：python3 codex-repoint-watch
+"""
+
+import hashlib
+import os
+import subprocess
+import sys
+import time
+import tomllib
+from datetime import datetime
+
+IS_WIN = sys.platform == "win32"
+CODEX_HOME = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+CONFIG = os.path.join(CODEX_HOME, "config.toml")
+LOGFILE = os.path.join(CODEX_HOME, "repoint-watch.log")
+LOCKFILE = os.path.join(CODEX_HOME, ".repoint-watch.lock")
+PIDFILE = os.path.join(CODEX_HOME, ".repoint-watch.pid")
+# repoint 与本脚本同目录（Linux: ~/.local/bin；Windows: 任意部署目录）
+REPOINT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "codex-repoint")
+
+POLL_SEC = 1.5
+DEBOUNCE_SEC = 4.0
+
+
+# ---------------- 跨平台文件锁 ----------------
+
+if IS_WIN:
+    import msvcrt
+
+    def lock_try(fh):
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def lock_release(fh):
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+else:
+    import fcntl
+
+    def lock_try(fh):
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def lock_release(fh):
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+def log(msg):
+    line = f"[{datetime.now().strftime('%m-%d %H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    try:
+        with open(LOGFILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def file_hash(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def effective(cfg):
+    """从 config.toml 提取真正决定路由的三元组。"""
+    prov = cfg.get("model_provider") or "openai"
+    pb = (cfg.get("model_providers") or {}).get(prov) or {}
+    return (prov, pb.get("base_url"), cfg.get("model"))
+
+
+def read_effective():
+    try:
+        with open(CONFIG, "rb") as f:
+            cfg = tomllib.load(f)
+        return effective(cfg)
+    except Exception:
+        return None
+
+
+def run_repoint(trigger_desc):
+    lock = open(LOCKFILE, "a+")
+    if not lock_try(lock):
+        log("上一次 repoint 仍在运行，跳过本次触发")
+        lock.close()
+        return
+    try:
+        log(f"触发 codex-repoint --auto  （{trigger_desc}）")
+        p = subprocess.run([sys.executable, REPOINT, "--auto"],
+                           capture_output=True, text=True, timeout=300)
+        tail = [l for l in (p.stdout or "").splitlines() if l.strip()]
+        for l in tail[-14:]:
+            log("  | " + l)
+        if p.returncode != 0:
+            log(f"repoint 退出码 {p.returncode}")
+            for l in (p.stderr or "").splitlines()[-6:]:
+                log("  ! " + l)
+        else:
+            log("repoint 完成")
+    except subprocess.TimeoutExpired:
+        log("repoint 超时（300s），已放弃本次")
+    finally:
+        lock_release(lock)
+        lock.close()
+
+
+def main():
+    # 单实例保护：已有守护在跑就直接退出（防止启动项+手动重复拉起）
+    # PIDFILE 仅作锁标记用，不写入内容（Windows 下 msvcrt 锁定的字节
+    # 不允许其它句柄再写，写 pid 会自己跟自己冲突）
+    inst = open(PIDFILE, "a+")
+    if not lock_try(inst):
+        print("codex-repoint-watch 已在运行，本实例退出。")
+        return 0
+
+    log("=" * 58)
+    log(f"codex-repoint-watch 启动 (pid={os.getpid()}, {'Windows' if IS_WIN else 'Linux'})，"
+        f"监听 {CONFIG}")
+    if not os.path.exists(REPOINT):
+        log(f"✘ 找不到同目录的 codex-repoint 脚本: {REPOINT}")
+        return 2
+
+    state = read_effective()
+    if state is None:
+        log("config.toml 暂不可读，以空状态启动")
+    else:
+        log(f"当前生效配置: provider={state[0]} model={state[2]}")
+        log(f"             base_url={state[1]}")
+
+    last_hash = file_hash(CONFIG)
+    pending_since = None
+
+    while True:
+        time.sleep(POLL_SEC)
+        h = file_hash(CONFIG)
+        if h != last_hash:
+            last_hash = h
+            pending_since = time.time()   # 文件变了，开始防抖
+            continue
+        if pending_since and (time.time() - pending_since) >= DEBOUNCE_SEC:
+            pending_since = None          # 已稳定
+            new_state = read_effective()
+            if new_state is None:
+                log("config.toml 解析失败，跳过")
+                continue
+            if new_state == state:
+                log("config.toml 有改动，但生效路由未变，忽略")
+                continue
+            old, state = state, new_state
+            log(f"检测到供应商切换: {old} -> {new_state}")
+            run_repoint(f"{old and old[0]}/{old and old[2]} -> "
+                        f"{new_state[0]}/{new_state[2]}")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        log("收到中断，退出")
+        sys.exit(0)

@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""
+codex-repoint —— 把所有历史会话重新指向当前可用的 模型/供应商。
+
+用途：
+  Codex 会把 model + model_provider 钉在每个会话（threads 表）里。
+  当你换平台（cc-switch 切中转站/百炼/官方）时，旧会话仍会请求
+  已下架的模型或错误的供应商，于是 401/503 -> 重试 -> 界面一直"重连"。
+
+  跑一次本脚本，所有旧对话就能在新平台下继续往下干，历史完整保留。
+
+用法：
+  codex-repoint --dry-run          # 只看会改什么，不写库
+  codex-repoint                    # 只修坏掉的会话（推荐）
+  codex-repoint --all              # 强制把所有会话都指向目标模型
+  codex-repoint -m gpt-6.3-astra   # 指定目标模型
+  codex-repoint -p openai -m gpt-6.3-astra --restart   # 切回官方
+  codex-repoint --auto             # 守护进程用：免确认、仅在必要时动 App
+
+判定"坏掉"的标准：
+  · model_provider 不是当前目标 provider（例如还钉在 openai，而你已登出）
+  · 或 model 不在目标平台可用列表里（例如已下架 / 跨平台模型名不互通）
+
+安全设计：
+  · 写入前先在线校验目标模型在目标平台真实存在，否则中止且不写库
+  · 先在只读模式算出完整计划；计划为空则直接退出，绝不碰桌面端
+  · 写库前自动备份到 ~/.codex/backups/<时间戳>/
+"""
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+from datetime import datetime
+
+IS_WIN = sys.platform == "win32"
+CODEX_HOME = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+CONFIG = os.path.join(CODEX_HOME, "config.toml")
+STATE_DB = os.path.join(CODEX_HOME, "state_5.sqlite")
+GLOBAL_DB = os.path.join(CODEX_HOME, ".codex-global-state.sqlite")
+MODELS_CACHE = os.path.join(CODEX_HOME, "models_cache.json")
+BACKUP_ROOT = os.path.join(CODEX_HOME, "backups")
+RECENTS_KEY = "composer-recent-model-configurations-v1"
+
+# 平台差异：进程名 / 可执行文件。均可用环境变量覆盖：
+#   CODEX_APP_PROC  进程匹配名（Linux: pgrep -f 的模式; Windows: tasklist 映像名）
+#   CODEX_APP_BIN   桌面端可执行文件路径
+if IS_WIN:
+    APP_PROC_PATTERN = os.environ.get("CODEX_APP_PROC", "ChatGPT.exe")
+    _APP_BIN_DEFAULT = None          # 运行时按常见安装位置探测
+else:
+    APP_PROC_PATTERN = os.environ.get("CODEX_APP_PROC", "Chat" + "GPT")
+    _APP_BIN_DEFAULT = "/usr/bin/chatgpt"
+APP_BIN = os.environ.get("CODEX_APP_BIN") or _APP_BIN_DEFAULT
+
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+def load_config():
+    with open(CONFIG, "rb") as f:
+        return tomllib.load(f)
+
+
+def provider_block(cfg, provider_id):
+    return (cfg.get("model_providers") or {}).get(provider_id) or {}
+
+
+def open_ro(path):
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+
+
+def native_models():
+    """OpenAI 原生供应商没有 base_url，用本地 models_cache.json 作为可用列表。"""
+    if not os.path.exists(MODELS_CACHE):
+        return None
+    try:
+        with open(MODELS_CACHE, "rb") as f:
+            d = json.load(f)
+        got = {(m.get("slug") or m.get("id")) for m in d.get("models", [])}
+        return {x for x in got if x} or None
+    except Exception:
+        return None
+
+
+def fallback_model():
+    """config.toml 没写 model 时（cc-switch 官方模板为空），取原生缓存第一个。"""
+    live = native_models()
+    if live:
+        try:
+            with open(MODELS_CACHE, "rb") as f:
+                d = json.load(f)
+            for m in d.get("models", []):
+                slug = m.get("slug") or m.get("id")
+                if slug:
+                    return slug
+        except Exception:
+            pass
+        return sorted(live)[0]
+    return None
+
+
+def resolve_token(pb):
+    """取出该 provider 的 API key。
+
+    cc-switch 有两种写法：
+      A) config.toml 内 experimental_bearer_token = "sk-..."
+      B) 写入 ~/.codex/auth.json 的 OPENAI_API_KEY
+    两种都要能读到，否则在线校验会静默跳过。
+    """
+    t = pb.get("experimental_bearer_token")
+    if t:
+        return t
+    env_key = pb.get("env_key")
+    if env_key:
+        v = os.environ.get(env_key)
+        if v:
+            return v
+    auth = os.path.join(CODEX_HOME, "auth.json")
+    if os.path.exists(auth):
+        try:
+            with open(auth, "rb") as f:
+                d = json.load(f)
+            for k in ("OPENAI_API_KEY", "api_key", "apiKey"):
+                if d.get(k):
+                    return d[k]
+        except Exception:
+            pass
+    return None
+
+
+def fetch_live_models(base_url, token, timeout=25):
+    """向中转站拉取真实可用模型列表；失败返回 None（跳过校验）。
+
+    注意：中转站普遍在 Cloudflare 后面，会拦截 Python-urllib 的默认 UA（403），
+    必须伪装成 curl。同时依次尝试「走系统代理」和「绕过代理」两条路径。
+    """
+    if not base_url:
+        return None
+    url = base_url.rstrip("/") + "/models"
+    openers = [urllib.request.build_opener(),
+               urllib.request.build_opener(urllib.request.ProxyHandler({}))]
+    last = None
+    for op in openers:
+        req = urllib.request.Request(url)
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        req.add_header("User-Agent", "curl/8.5.0")
+        req.add_header("Accept", "application/json")
+        try:
+            with op.open(req, timeout=timeout) as r:
+                data = json.load(r)
+            return {m["id"] for m in data.get("data", [])
+                    if isinstance(m, dict) and m.get("id")}
+        except Exception as e:
+            last = e
+    log(f"  ! 拉取模型列表失败（跳过在线校验）：{last}")
+    return None
+
+
+def supported_efforts(cfg, model):
+    """查出该模型支持的推理档位。
+
+    依次查：config.toml 的 model_catalog_json（cc-switch 写的）
+            -> ~/.codex/models_cache.json（OpenAI 原生拉取的）
+    原生模型支持 `ultra`，中转站模型通常不支持，两者必须分别对待，
+    否则会把原生会话的 ultra 档位误降级。
+    """
+    fallback = {"none", "low", "medium", "high", "xhigh", "max"}
+    sources = []
+    path = cfg.get("model_catalog_json")
+    if path:
+        sources.append(path)
+    sources.append(MODELS_CACHE)
+
+    for src in sources:
+        if not os.path.exists(src):
+            continue
+        try:
+            with open(src, "rb") as f:
+                cat = json.load(f)
+        except Exception:
+            continue
+        for m in cat.get("models", []):
+            if not isinstance(m, dict):
+                continue
+            if model in (m.get("slug"), m.get("id"), m.get("model")):
+                levels = (m.get("supported_reasoning_levels")
+                          or m.get("reasoningLevels") or [])
+                got = set()
+                for x in levels:
+                    if isinstance(x, dict) and x.get("effort"):
+                        got.add(x["effort"])
+                    elif isinstance(x, str):
+                        got.add(x)
+                if got:
+                    return got
+    return fallback
+
+
+def find_app_bin():
+    """定位桌面端可执行文件；Windows 按常见安装位置探测。"""
+    if APP_BIN and os.path.exists(APP_BIN):
+        return APP_BIN
+    if IS_WIN:
+        import glob as _glob
+        local = os.environ.get("LOCALAPPDATA", "")
+        pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        cands = [
+            os.path.join(local, "Programs", "ChatGPT", "ChatGPT.exe"),
+            os.path.join(local, "ChatGPT", "ChatGPT.exe"),
+            os.path.join(pf, "ChatGPT", "ChatGPT.exe"),
+            os.path.join(pf86, "ChatGPT", "ChatGPT.exe"),
+        ]
+        cands += _glob.glob(os.path.join(local, "Programs", "*", "ChatGPT.exe"))
+        cands += _glob.glob(os.path.join(pf, "*", "ChatGPT.exe"))
+        for c in cands:
+            if os.path.exists(c):
+                return c
+    return APP_BIN
+
+
+def app_running():
+    try:
+        if IS_WIN:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {APP_PROC_PATTERN}", "/NH"],
+                capture_output=True, text=True, timeout=20)
+            return APP_PROC_PATTERN.lower() in (out.stdout or "").lower()
+        out = subprocess.run(["pgrep", "-c", "-f", APP_PROC_PATTERN],
+                             capture_output=True, text=True, timeout=10)
+        return int((out.stdout or "0").strip() or 0) > 0
+    except Exception:
+        return False
+
+
+def stop_app():
+    if IS_WIN:
+        # /T 连同子进程(app-server 等)一起结束，/F 强制
+        subprocess.run(["taskkill", "/IM", APP_PROC_PATTERN, "/T", "/F"],
+                       capture_output=True, text=True, timeout=30)
+    else:
+        subprocess.run(["pkill", "-f", APP_PROC_PATTERN],
+                       capture_output=True, text=True, timeout=15)
+    for _ in range(20):
+        if not app_running():
+            return True
+        time.sleep(0.5)
+    return not app_running()
+
+
+def start_app():
+    exe = find_app_bin()
+    if not exe:
+        log("  ! 未找到桌面端可执行文件，请手动启动 ChatGPT 桌面端"
+            "（或设置环境变量 CODEX_APP_BIN 指向它）")
+        return False
+    env = dict(os.environ,
+               CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
+    if IS_WIN:
+        DETACHED_PROCESS = 0x00000008
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        subprocess.Popen(
+            [exe], env=env, cwd=os.path.dirname(exe),
+            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen(["setsid", exe], env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
+def backup(paths, tag):
+    dst_dir = os.path.join(BACKUP_ROOT, tag)
+    os.makedirs(dst_dir, exist_ok=True)
+    made = []
+    for p in paths:
+        for cand in (p, p + "-wal", p + "-shm"):
+            if os.path.exists(cand):
+                dst = os.path.join(dst_dir, os.path.basename(cand))
+                shutil.copy2(cand, dst)
+                made.append(dst)
+    return dst_dir, made
+
+
+def checkpoint(db_path):
+    """把 WAL 落盘，保证备份/改写一致。"""
+    if not os.path.exists(db_path):
+        return
+    try:
+        c = sqlite3.connect(db_path, timeout=10)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c.close()
+    except Exception:
+        pass
+
+
+# ---------------- 计划（只读） ----------------
+
+def plan_threads(cfg, target_model, target_provider, allowed_efforts,
+                 live, only_broken):
+    conn = open_ro(STATE_DB)
+    rows = list(conn.execute(
+        "select id, model_provider, model, reasoning_effort, title from threads"))
+    conn.close()
+
+    default_effort = cfg.get("model_reasoning_effort") or "high"
+    # 目标档位不支持时的降级顺序（例如 qwen3.8-flash 只有 low/medium/xhigh）
+    effort_pref = ["medium", "high", "xhigh", "low", "max", "none"]
+    plan, skipped = [], []
+    for tid, prov, model, effort, title in rows:
+        broken = ((prov != target_provider)
+                  or (live is not None and model not in live))
+        if only_broken and not broken:
+            skipped.append((tid, prov, model, title))
+            continue
+        new_effort = effort
+        if effort is not None and effort not in allowed_efforts:
+            if default_effort in allowed_efforts:
+                new_effort = default_effort
+            else:
+                new_effort = next((e for e in effort_pref
+                                   if e in allowed_efforts), effort)
+        plan.append((tid, prov, model, effort, target_provider,
+                     target_model, new_effort, title))
+    return plan, skipped, len(rows)
+
+
+def plan_recents(target_model, target_effort, live):
+    if not os.path.exists(GLOBAL_DB):
+        return []
+    conn = open_ro(GLOBAL_DB)
+    rows = list(conn.execute(
+        "select scope, value from settings where key=?", (RECENTS_KEY,)))
+    conn.close()
+    changes = []
+    for scope, value in rows:
+        try:
+            items = json.loads(value)
+        except Exception:
+            continue
+        if not isinstance(items, list):
+            continue
+        kept = [it for it in items
+                if isinstance(it, dict) and it.get("model")
+                and (live is None or it["model"] in live)]
+        head = {"model": target_model, "reasoningEffort": target_effort,
+                "serviceTier": None}
+        new = [head] + [k for k in kept if k.get("model") != target_model]
+        if json.dumps(new, sort_keys=True) != json.dumps(items, sort_keys=True):
+            dropped = list(dict.fromkeys(
+                i.get("model") for i in items if isinstance(i, dict)
+                and i.get("model") not in [k.get("model") for k in kept]))
+            changes.append((scope, json.dumps(new, ensure_ascii=False),
+                            dropped, [k["model"] for k in new]))
+    return changes
+
+
+def print_plan(plan, skipped, total, recents):
+    log(f"\n[state_5.sqlite] threads 共 {total} 个会话")
+    log(f"  需重指 {len(plan)} 个：")
+    for tid, prov, model, effort, np, nm, ne, title in plan:
+        t = " ".join(str(title or "(无标题)").split())[:36]
+        extra = f"  effort {effort}->{ne}" if ne != effort else ""
+        log(f"    {tid[:13]}  {prov}/{model} -> {np}/{nm}{extra}   «{t}»")
+    if skipped:
+        log(f"  跳过 {len(skipped)} 个（仍可用，保留原模型）：")
+        for tid, prov, model, title in skipped:
+            t = " ".join(str(title or "(无标题)").split())[:36]
+            log(f"    {tid[:13]}  {prov}/{model}   «{t}»")
+    for scope, _v, dropped, kept in recents:
+        log(f"\n[.codex-global-state.sqlite] scope={scope[:28]}")
+        log(f"  移除死模型: {dropped}")
+        log(f"  保留: {kept}")
+
+
+# ---------------- 写入 ----------------
+
+def apply_threads(plan):
+    conn = sqlite3.connect(STATE_DB, timeout=20)
+    conn.execute("BEGIN")
+    now_ms = int(time.time() * 1000)
+    for tid, prov, model, effort, np, nm, ne, title in plan:
+        conn.execute(
+            "update threads set model_provider=?, model=?, reasoning_effort=?, "
+            "updated_at_ms=?, recency_at_ms=? where id=?",
+            (np, nm, ne, now_ms, now_ms, tid))
+    conn.commit()
+    conn.close()
+
+
+def apply_recents(recents):
+    conn = sqlite3.connect(GLOBAL_DB, timeout=20)
+    for scope, value, _dropped, _kept in recents:
+        conn.execute("update settings set value=? where scope=? and key=?",
+                     (value, scope, RECENTS_KEY))
+    conn.commit()
+    conn.close()
+
+
+# ---------------- 主流程 ----------------
+
+def main():
+    ap = argparse.ArgumentParser(description="把历史会话重指到当前可用模型")
+    ap.add_argument("-m", "--model", help="目标模型（默认取 config.toml 的 model）")
+    ap.add_argument("-p", "--provider", help="目标 model_provider（默认取 config.toml）")
+    ap.add_argument("--dry-run", action="store_true", help="只预览，不写库")
+    ap.add_argument("--all", action="store_true",
+                    help="强制重指所有会话（默认只修坏掉的，保留仍可用会话的原模型）")
+    ap.add_argument("--base-url", help="覆盖在线校验用的 base_url（演练其它平台时用）")
+    ap.add_argument("--token", help="覆盖在线校验用的 API key")
+    ap.add_argument("--no-validate", action="store_true", help="跳过在线校验模型")
+    ap.add_argument("--restart", action="store_true", help="改完重启桌面端")
+    ap.add_argument("--auto", action="store_true",
+                    help="守护模式：免确认；仅当确需写库时才关闭桌面端，且只在原本运行时才重启")
+    ap.add_argument("--yes", "-y", action="store_true", help="不询问直接执行")
+    args = ap.parse_args()
+
+    cfg = load_config()
+    target_provider = args.provider or cfg.get("model_provider") or "openai"
+    target_model = args.model or cfg.get("model") or fallback_model()
+    default_effort = cfg.get("model_reasoning_effort") or "high"
+
+    if not target_model:
+        log("✘ 无法确定目标模型：config.toml 没有 model 且本地无原生模型缓存，"
+            "请用 -m 指定")
+        return 2
+
+    log("=" * 66)
+    log(f"codex-repoint{'  [AUTO]' if args.auto else ''}")
+    log("=" * 66)
+    log(f"  CODEX_HOME    {CODEX_HOME}")
+    log(f"  目标 provider {target_provider}")
+    log(f"  目标 model    {target_model}"
+        + ("（config 未指定，取自原生缓存）"
+           if not (args.model or cfg.get("model")) else ""))
+    log(f"  推理档位默认  {default_effort}")
+
+    pb = provider_block(cfg, target_provider)
+    base_url = args.base_url or pb.get("base_url")
+    token = args.token or resolve_token(pb)
+    log(f"  base_url      {base_url or '(无 —— 视为 OpenAI 原生供应商)'}")
+
+    live = None
+    if not args.no_validate:
+        log("\n在线校验目标模型 ...")
+        if base_url:
+            live = fetch_live_models(base_url, token)
+        else:
+            live = native_models()
+            if live is not None:
+                log(f"  (原生供应商：改用本地 models_cache.json 校验，共 {len(live)} 个)")
+        if live is not None:
+            if target_model in live:
+                log(f"  ✔ {target_model} 在可用列表内（共 {len(live)} 个）")
+            else:
+                log(f"  ✘ {target_model} 不在可用列表内！")
+                cand = sorted(x for x in live
+                              if not x.startswith(("gpt-image", "qwen-image")))
+                log(f"    可选: {', '.join(cand[:16])}")
+                log("    已中止，未修改任何数据。请用 -m 选一个可用模型。")
+                return 3
+
+    if not os.path.exists(STATE_DB):
+        log(f"\n✘ 找不到 {STATE_DB}")
+        return 4
+
+    allowed = supported_efforts(cfg, target_model)
+    log(f"\n{target_model} 支持的推理档位: {sorted(allowed)}")
+
+    # 只读算计划
+    plan, skipped, total = plan_threads(
+        cfg, target_model, target_provider, allowed, live, not args.all)
+    recents = plan_recents(target_model, default_effort, live)
+    # 「最近使用」仅在真的含死模型时才值得改写：
+    # 单纯把目标模型排到头部是装饰性变更，而该列表由运行中的桌面端自己维护，
+    # 为它杀掉 App 得不偿失，运行中写入也会被 App 回写覆盖。
+    recents = [r for r in recents if r[2]]
+    print_plan(plan, skipped, total, recents)
+
+    if args.dry_run:
+        log("\n" + "=" * 66)
+        log(f"DRY-RUN 结束：将会重指 {len(plan)} 个会话（未写库）")
+        log("=" * 66)
+        return 0
+
+    if not plan and not recents:
+        log("\n" + "=" * 66)
+        log("所有会话均健康，无需处理（未触碰桌面端）。")
+        log("=" * 66)
+        return 0
+
+    was_running = app_running()
+    if was_running:
+        log("\n桌面端正在运行，需要先关闭以避免写冲突 ...")
+        if not (args.yes or args.auto):
+            ans = input("  现在关闭 ChatGPT 桌面端？[Y/n] ").strip().lower()
+            if ans in ("n", "no"):
+                log("  已取消。请手动关闭后重试。")
+                return 1
+        if not stop_app():
+            log("  ✘ 关闭失败，请手动退出桌面端后重试。")
+            return 1
+        log("  ✔ 已关闭")
+        time.sleep(1.5)
+
+    checkpoint(STATE_DB)
+    checkpoint(GLOBAL_DB)
+    tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+    d, files = backup([STATE_DB, GLOBAL_DB], tag)
+    log(f"\n已备份 {len(files)} 个文件 -> {d}")
+
+    if plan:
+        apply_threads(plan)
+        log(f"  ✔ 已更新 {len(plan)} 个会话")
+    if recents:
+        apply_recents(recents)
+        log(f"  ✔ 已更新 {len(recents)} 处「最近使用」")
+
+    log("\n" + "=" * 66)
+    log(f"完成：{len(plan)} 个会话已重指到 {target_provider}/{target_model}")
+    log("历史消息、工具调用记录、附件全部保留，可直接在原对话继续。")
+    if args.restart or (args.auto and was_running):
+        if start_app():
+            log("已重启桌面端。")
+    else:
+        log("请重新启动 ChatGPT 桌面端。")
+    log("=" * 66)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
