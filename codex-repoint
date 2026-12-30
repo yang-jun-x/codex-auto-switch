@@ -21,6 +21,23 @@ codex-repoint —— 把所有历史会话重新指向当前可用的 模型/供
   · model_provider 不是当前目标 provider（例如还钉在 openai，而你已登出）
   · 或 model 不在目标平台可用列表里（例如已下架 / 跨平台模型名不互通）
 
+2026-12-30 补齐的第二道钉子（Codex 0.180 回归）：
+  0.179 时代只改 state_5.sqlite 的 threads.model 就够。
+  0.180 起，"pre-sampling compact"（长会话每轮开始前先压缩历史）用的是
+  rollout JSONL 里【最后一条 turn_context】记录的 model，而不是 threads.model。
+  于是长会话即使数据库已改指新平台，压缩请求仍带着旧模型名 -> 服务端
+  "Model not found: <旧模型>" -> 界面表现为"旧对话继续不了/一直重连"。
+  本条由实验验证：只改库 -> 压缩失败；只把最后一条 turn_context 的 model
+  改成新模型 -> 压缩成功、随后正常出话。
+
+  因此本脚本现在会顺手把每条待修会话 rollout 里【最后一条 turn_context】
+  的 model / effort 原地改写为目标值：
+    · 等长改写（用行尾空格补齐），不改文件长度、不移动任何字节偏移，
+      不会打乱 Codex 的历史投影游标
+    · 只动最后一条，历史每轮真实用过什么模型保持原样
+    · 新模型名比旧的长时才会变长，此时把该会话的投影游标归零，让桌面端重扫
+    · 旧值原文写进备份目录，可回滚；--no-rollout-patch 可整体关闭
+
 安全设计：
   · 写入前先在线校验目标模型在目标平台真实存在，否则中止且不写库
   · 先在只读模式算出完整计划；计划为空则直接退出，绝不碰桌面端
@@ -30,6 +47,7 @@ codex-repoint —— 把所有历史会话重新指向当前可用的 模型/供
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -40,10 +58,13 @@ import urllib.request
 from datetime import datetime
 
 IS_WIN = sys.platform == "win32"
+if IS_WIN and sys.stdout is not None:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 CODEX_HOME = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
 CONFIG = os.path.join(CODEX_HOME, "config.toml")
 STATE_DB = os.path.join(CODEX_HOME, "state_5.sqlite")
 GLOBAL_DB = os.path.join(CODEX_HOME, ".codex-global-state.sqlite")
+HISTORY_DB = os.path.join(CODEX_HOME, "thread_history_1.sqlite")
 MODELS_CACHE = os.path.join(CODEX_HOME, "models_cache.json")
 BACKUP_ROOT = os.path.join(CODEX_HOME, "backups")
 RECENTS_KEY = "composer-recent-model-configurations-v1"
@@ -205,6 +226,25 @@ def supported_efforts(cfg, model):
     return fallback
 
 
+def app_aumid():
+    """从包路径推 AppX 的 AUMID，用于绕开"版本号一变路径就失效"的问题。
+
+    WindowsApps 里的可执行文件路径带版本号（OpenAI.Codex_26.1218.14179.0...），
+    每升级一次，用户环境变量里记的路径就作废；而包族名
+    （OpenAI.Codex_<PublisherId>）和 AUMID（<包族名>!App）升级后不变。
+    """
+    forced = os.environ.get("CODEX_APP_AUMID")
+    if forced:
+        return forced
+    for src in (APP_BIN or "", os.environ.get("CODEX_APP_BIN") or ""):
+        if not src:
+            continue
+        m = re.search(r"([A-Za-z0-9.\-]+)_\d[\d.]*_[A-Za-z0-9]*__([a-z0-9]{13})", src)
+        if m:
+            return f"{m.group(1)}_{m.group(2)}!App"
+    return None
+
+
 def find_app_bin():
     """定位桌面端可执行文件；Windows 按常见安装位置探测。"""
     if APP_BIN and os.path.exists(APP_BIN):
@@ -222,10 +262,16 @@ def find_app_bin():
         ]
         cands += _glob.glob(os.path.join(local, "Programs", "*", "ChatGPT.exe"))
         cands += _glob.glob(os.path.join(pf, "*", "ChatGPT.exe"))
+        # Store 版（WindowsApps 默认拒绝列目录，套一层 try）
+        try:
+            cands += _glob.glob(os.path.join(pf, "WindowsApps", "OpenAI.Codex_*",
+                                             "app", "ChatGPT.exe"))
+        except Exception:
+            pass
         for c in cands:
             if os.path.exists(c):
                 return c
-    return APP_BIN
+    return APP_BIN if APP_BIN and os.path.exists(APP_BIN) else None
 
 
 def app_running():
@@ -258,13 +304,28 @@ def stop_app():
 
 
 def start_app():
+    env = dict(os.environ,
+               CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
     exe = find_app_bin()
-    if not exe:
+    if IS_WIN:
+        # 优先用 AUMID 走商店应用启动：路径不用管版本号，升级后也不会失效
+        aumid = app_aumid()
+        if aumid and not (exe and os.path.exists(exe)):
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            subprocess.Popen(
+                ["explorer.exe", "shell:AppsFolder\\" + aumid],
+                env=env, creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(40):
+                time.sleep(0.5)
+                if app_running():
+                    return True
+            return True   # explorer 是异步的，已经发出去就算成功
+    if not exe or not os.path.exists(exe):
         log("  ! 未找到桌面端可执行文件，请手动启动 ChatGPT 桌面端"
             "（或设置环境变量 CODEX_APP_BIN 指向它）")
         return False
-    env = dict(os.environ,
-               CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
     if IS_WIN:
         DETACHED_PROCESS = 0x00000008
         CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -309,18 +370,22 @@ def plan_threads(cfg, target_model, target_provider, allowed_efforts,
                  live, only_broken):
     conn = open_ro(STATE_DB)
     rows = list(conn.execute(
-        "select id, model_provider, model, reasoning_effort, title from threads"))
+        "select id, model_provider, model, reasoning_effort, title, rollout_path "
+        "from threads"))
     conn.close()
 
     default_effort = cfg.get("model_reasoning_effort") or "high"
     # 目标档位不支持时的降级顺序（例如 qwen3.8-flash 只有 low/medium/xhigh）
     effort_pref = ["medium", "high", "xhigh", "low", "max", "none"]
     plan, skipped = [], []
-    for tid, prov, model, effort, title in rows:
+    # 每个会话"最终会用什么模型/档位"，用于修补 rollout 里最后一条 turn_context
+    targets = {}
+    for tid, prov, model, effort, title, rollout in rows:
         broken = ((prov != target_provider)
                   or (live is not None and model not in live))
         if only_broken and not broken:
-            skipped.append((tid, prov, model, title))
+            skipped.append((tid, prov, model, effort, title, rollout))
+            targets[tid] = (rollout, model, effort)
             continue
         new_effort = effort
         if effort is not None and effort not in allowed_efforts:
@@ -330,8 +395,9 @@ def plan_threads(cfg, target_model, target_provider, allowed_efforts,
                 new_effort = next((e for e in effort_pref
                                    if e in allowed_efforts), effort)
         plan.append((tid, prov, model, effort, target_provider,
-                     target_model, new_effort, title))
-    return plan, skipped, len(rows)
+                     target_model, new_effort, title, rollout))
+        targets[tid] = (rollout, target_model, new_effort)
+    return plan, skipped, len(rows), targets
 
 
 def plan_recents(target_model, target_effort, live):
@@ -364,22 +430,34 @@ def plan_recents(target_model, target_effort, live):
     return changes
 
 
-def print_plan(plan, skipped, total, recents):
+def print_plan(plan, skipped, total, recents, rollout_patches=None):
     log(f"\n[state_5.sqlite] threads 共 {total} 个会话")
     log(f"  需重指 {len(plan)} 个：")
-    for tid, prov, model, effort, np, nm, ne, title in plan:
+    for tid, prov, model, effort, np, nm, ne, title, _rp in plan:
         t = " ".join(str(title or "(无标题)").split())[:36]
         extra = f"  effort {effort}->{ne}" if ne != effort else ""
         log(f"    {tid[:13]}  {prov}/{model} -> {np}/{nm}{extra}   «{t}»")
     if skipped:
         log(f"  跳过 {len(skipped)} 个（仍可用，保留原模型）：")
-        for tid, prov, model, title in skipped:
+        for tid, prov, model, effort, title, _rp in skipped:
             t = " ".join(str(title or "(无标题)").split())[:36]
             log(f"    {tid[:13]}  {prov}/{model}   «{t}»")
     for scope, _v, dropped, kept in recents:
         log(f"\n[.codex-global-state.sqlite] scope={scope[:28]}")
         log(f"  移除死模型: {dropped}")
         log(f"  保留: {kept}")
+    if rollout_patches:
+        log(f"\n[rollout JSONL] 需修补最后一条 turn_context 的会话 "
+            f"{len(rollout_patches)} 个（否则压缩请求仍用旧模型）：")
+        for tid, (_rp, info) in rollout_patches.items():
+            if not info:
+                continue
+            eff = ""
+            if info["old_effort"] != info["new_effort"]:
+                eff = f"  effort {info['old_effort']}->{info['new_effort']}"
+            grew = "  (变长，投影游标归零)" if info["grew"] else ""
+            log(f"    {tid[:13]}  {info['old_model']} -> {info['new_model']}"
+                f"{eff}{grew}")
 
 
 # ---------------- 写入 ----------------
@@ -388,7 +466,7 @@ def apply_threads(plan):
     conn = sqlite3.connect(STATE_DB, timeout=20)
     conn.execute("BEGIN")
     now_ms = int(time.time() * 1000)
-    for tid, prov, model, effort, np, nm, ne, title in plan:
+    for tid, prov, model, effort, np, nm, ne, title, _rp in plan:
         conn.execute(
             "update threads set model_provider=?, model=?, reasoning_effort=?, "
             "updated_at_ms=?, recency_at_ms=? where id=?",
@@ -406,6 +484,116 @@ def apply_recents(recents):
     conn.close()
 
 
+# ---------------- rollout 补丁（0.180 起必需） ----------------
+
+def find_last_turn_context(path):
+    """在 rollout JSONL 里找最后一条 turn_context，返回 (行首字节偏移, 整行 bytes)。
+
+    rollout 是只追加的 JSONL；压缩请求用的就是"最后一条 turn_context"里的 model，
+    所以只要把这一条的 model 换掉，长会话就还能在新平台上压缩+继续。
+    """
+    if not path or not os.path.exists(path):
+        return None
+    found, offset = None, 0
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if b'"turn_context"' in line:
+                    found = (offset, line)
+                offset += len(line)
+    except OSError:
+        return None
+    return found
+
+
+def _swap_json_field(raw, key, old, new):
+    """只在原始字节里替换 "key":"old" 这一个值，保留原有空格/转义风格。"""
+    if old is None or new is None:
+        return raw
+    pat = re.compile(rb'"' + key.encode() + rb'"\s*:\s*"'
+                     + re.escape(str(old).encode()) + rb'"')
+    repl = (('"%s":"%s"' % (key, new)).encode())
+    return pat.sub(lambda _m: repl, raw, count=1)
+
+
+def plan_rollout_patch(path, model, effort, allowed):
+    """算出该 rollout 最后一条 turn_context 需要怎么改；无需改返回 None。"""
+    got = find_last_turn_context(path)
+    if not got:
+        return None
+    offset, raw = got
+    body = raw.rstrip(b"\r\n")
+    ending = raw[len(body):]
+    try:
+        payload = (json.loads(body.decode("utf-8", "replace")).get("payload") or {})
+    except Exception:
+        return None
+
+    old_model = payload.get("model")
+    old_effort = payload.get("effort")
+    new_effort = old_effort
+    if old_effort is not None and old_effort not in allowed:
+        new_effort = effort if effort in allowed else old_effort
+
+    if old_model == model and old_effort == new_effort:
+        return None
+
+    new_body = body
+    if old_model and old_model != model:
+        new_body = _swap_json_field(new_body, "model", old_model, model)
+    if old_effort and new_effort and old_effort != new_effort:
+        new_body = _swap_json_field(new_body, "effort", old_effort, new_effort)
+    if new_body == body:
+        return None
+
+    grew = len(new_body) > len(body)
+    if not grew:
+        # 用行尾空格补齐，文件长度不变 -> 历史投影的字节偏移全部有效
+        new_body = new_body + b" " * (len(body) - len(new_body))
+    return {"offset": offset, "old": raw, "new": new_body + ending,
+            "old_model": old_model, "new_model": model,
+            "old_effort": old_effort, "new_effort": new_effort, "grew": grew}
+
+
+def apply_rollout_patch(path, patch):
+    """把改好的那一行写回 rollout。
+
+    这里故意走"临时文件 + os.replace"的原子替换，而不是直接对着原文件写：
+    rollout 是用户唯一的历史底本，直接覆盖时若中途断电/被占用失败，
+    整条会话就废了；原子替换要么是旧内容、要么是新内容，不会出现半截文件。
+    等长改写虽不改变文件总字节数（历史投影的字节游标继续有效），
+    但同样可能写坏，所以两条路径都走原子替换。
+    """
+    off = patch["offset"]
+    old = patch["old"]
+    new = patch["new"]
+    with open(path, "rb") as f:
+        data = f.read()
+    # 只替换这一行的字节区间，其余历史内容原样保留
+    data = data[:off] + new + data[off + len(old):]
+    tmp = path + ".repoint-tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())      # 落盘后再替换，避免"写了个空文件"
+    os.replace(tmp, path)
+
+
+def reset_projection_cursor(thread_id):
+    """文件变长后，把 Codex 的增量投影游标归零，让它重新扫一遍。"""
+    if not os.path.exists(HISTORY_DB):
+        return
+    try:
+        c = sqlite3.connect(HISTORY_DB, timeout=10)
+        c.execute("update thread_history_projection_state set "
+                  "next_rollout_byte_offset=0, next_rollout_ordinal=0, "
+                  "items_revision=NULL where thread_id=?", (thread_id,))
+        c.commit()
+        c.close()
+    except Exception:
+        pass
+
+
 # ---------------- 主流程 ----------------
 
 def main():
@@ -419,6 +607,8 @@ def main():
     ap.add_argument("--token", help="覆盖在线校验用的 API key")
     ap.add_argument("--no-validate", action="store_true", help="跳过在线校验模型")
     ap.add_argument("--restart", action="store_true", help="改完重启桌面端")
+    ap.add_argument("--no-rollout-patch", action="store_true",
+                    help="不改 rollout 里最后一条 turn_context（0.180 下长会话可能仍压缩失败）")
     ap.add_argument("--auto", action="store_true",
                     help="守护模式：免确认；仅当确需写库时才关闭桌面端，且只在原本运行时才重启")
     ap.add_argument("--yes", "-y", action="store_true", help="不询问直接执行")
@@ -477,22 +667,33 @@ def main():
     log(f"\n{target_model} 支持的推理档位: {sorted(allowed)}")
 
     # 只读算计划
-    plan, skipped, total = plan_threads(
+    plan, skipped, total, targets = plan_threads(
         cfg, target_model, target_provider, allowed, live, not args.all)
     recents = plan_recents(target_model, default_effort, live)
     # 「最近使用」仅在真的含死模型时才值得改写：
     # 单纯把目标模型排到头部是装饰性变更，而该列表由运行中的桌面端自己维护，
     # 为它杀掉 App 得不偿失，运行中写入也会被 App 回写覆盖。
     recents = [r for r in recents if r[2]]
-    print_plan(plan, skipped, total, recents)
+
+    # rollout 里最后一条 turn_context 才是 0.180 压缩请求用的模型，一并算进计划。
+    # 注意这里连"数据库看着健康"的会话也要查：它们可能库已改、日志还钉着旧模型。
+    rollout_patches = {}
+    if not args.no_rollout_patch:
+        for tid, (rp, model, effort) in targets.items():
+            info = plan_rollout_patch(rp, model, effort, allowed)
+            if info:
+                rollout_patches[tid] = (rp, info)
+
+    print_plan(plan, skipped, total, recents, rollout_patches)
 
     if args.dry_run:
         log("\n" + "=" * 66)
-        log(f"DRY-RUN 结束：将会重指 {len(plan)} 个会话（未写库）")
+        log(f"DRY-RUN 结束：将会重指 {len(plan)} 个会话、"
+            f"修补 {len(rollout_patches)} 条 turn_context（未写库）")
         log("=" * 66)
         return 0
 
-    if not plan and not recents:
+    if not plan and not recents and not rollout_patches:
         log("\n" + "=" * 66)
         log("所有会话均健康，无需处理（未触碰桌面端）。")
         log("=" * 66)
@@ -524,6 +725,30 @@ def main():
     if recents:
         apply_recents(recents)
         log(f"  ✔ 已更新 {len(recents)} 处「最近使用」")
+
+    if rollout_patches:
+        done, failed = 0, 0
+        trail = os.path.join(d, "rollout-turn-context-orig.jsonl")
+        with open(trail, "w", encoding="utf-8") as fh:
+            for tid, (rp, info) in rollout_patches.items():
+                if not rp or not os.path.exists(rp):
+                    continue
+                try:
+                    apply_rollout_patch(rp, info)
+                    if info["grew"]:
+                        reset_projection_cursor(tid)
+                    done += 1
+                    fh.write(json.dumps({
+                        "thread": tid, "rollout": rp, "offset": info["offset"],
+                        "old": info["old"].decode("utf-8", "replace"),
+                        "new": info["new"].decode("utf-8", "replace"),
+                    }, ensure_ascii=False) + "\n")
+                except Exception as e:
+                    failed += 1
+                    log(f"  ! {tid[:13]} rollout 修补失败: {e}")
+        log(f"  ✔ 已修补 {done} 条 turn_context"
+            + (f"（{failed} 条失败）" if failed else "")
+            + f"，旧值留在 {trail}")
 
     log("\n" + "=" * 66)
     log(f"完成：{len(plan)} 个会话已重指到 {target_provider}/{target_model}")

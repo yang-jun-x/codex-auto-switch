@@ -1,8 +1,9 @@
 # Codex 多平台切换自动化 —— 部署与排障文档
 
-> 解决问题：Codex 桌面端"一直重连"、切换供应商后旧对话无法继续。
+> 解决问题：Codex 桌面端"一直重连"、切换供应商后旧对话无法继续（含 0.180 新引入的压缩失败）。
 > 适用环境：Linux（本机已部署完毕）+ Windows（按本文第 5 节部署）。
-> 最后更新：2026-12-20 · 全部结论均经过实机验证
+> 最后更新：2026-12-30 · 全部结论均经过实机验证
+> 本次新增：**第 11 节 0.180 回归事故**（只改库不够、启动项被系统禁用两处坑）
 
 ---
 
@@ -47,17 +48,23 @@ Codex 把 **model + model_provider 钉死在每个会话上**，存储在：
 ```
 cc-switch 里点切换
   └→ 重写 ~/.codex/config.toml
-      └→ codex-repoint-watch（守护：1.5s 轮询文件哈希 + 4s 防抖）
+      └→ codex-repoint-watch（守护：1.5s 轮询文件哈希 + 4s 防抖
+                              + 每 10 分钟兜底体检 + 启动时自检）
           └→ 识别 (provider, base_url, model) 三元组变化才触发
               └→ codex-repoint --auto
                   ├─ 闸1：在线拉取目标平台 /models，校验目标模型真实存在
                   │       （不存在 → 中止且不写库，列出可用模型）
                   ├─ 闸2：只读算计划；所有会话健康 → 直接退出，绝不碰桌面端
                   ├─ 关桌面端 → 备份两库 → UPDATE threads → 清理 UI「最近使用」死模型
+                  ├─ 补 rollout：把每个会话 JSONL 里**最后一条 turn_context** 的
+                  │   model/provider 换成新值（0.180 的压缩请求读这里）
                   └→ 原本在运行才自动重启桌面端（带 remote-control 抑制变量）
 ```
 
 默认策略是**只修坏掉的**：provider 不符或模型已下架的会话才重指；仍可用的会话保留用户原选择。要全部统一用 `--all`。
+
+> 0.180 起多了一道"补 rollout"：只改 `state_5.sqlite` 已经不够，压缩（pre-sampling compact）
+> 会从会话 JSONL 的最后一条 `turn_context` 里读模型名。详见第 11 节。
 
 ---
 
@@ -67,33 +74,28 @@ cc-switch 里点切换
 |---|---|---|---|
 | `codex-repoint` | 重指脚本（跨平台 Python，需 3.11+） | `~/.local/bin/` | `%USERPROFILE%\.local\bin\` |
 | `codex-repoint-watch` | 监听守护（跨平台） | `~/.local/bin/` | `%USERPROFILE%\.local\bin\` |
-| `codex-repoint-watch.service` | systemd 用户服务 | `~/.config/systemd/user/` | 不需要（用启动文件夹） |
+| `codex-repoint-watch.service` | systemd 用户服务 | `~/.config/systemd/user/` | 不需要（计划任务 + 启动文件夹，双保险） |
 | `install.ps1` / `uninstall.ps1` | Windows 一键装/卸 | 不需要 | `windows\` 目录 |
-| `install.sh` / `uninstall.sh` | Linux 一键装/卸（幂等） | `linux/` 目录 | 不需要 |
 | `codex-repoint.cmd` | Windows 命令包装器 | 不需要 | `%USERPROFILE%\.local\bin\` |
-| `Linux方法清单.md` | Linux 完整操作/排障清单 | 交付包根目录 | — |
-| 环境变量 `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1` | 关掉未登录时的每秒重连循环 | desktop 覆盖 + environment.d | install.ps1 用 setx 设置用户级 |
+| 计划任务 `CodexRepointWatch` | 每 5 分钟重复触发，守护挂了自动拉起 | 不需要（systemd 已够） | 任务计划程序 |
+| 环境变量 `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1` | 关掉未登录时的每秒重连循环 | desktop 覆盖 + environment.d | install.ps1 设置用户级 |
 
 环境变量覆盖项（两平台通用）：
 - `CODEX_HOME`：默认 `~/.codex`
-- `CODEX_APP_BIN`：桌面端可执行文件路径（Windows 找不到 ChatGPT.exe 时手动指定）
+- `CODEX_APP_BIN`：桌面端可执行文件路径（Windows 找不到 ChatGPT.exe 时手动指定；**Store 版带版本号，升级后必失效**）
+- `CODEX_APP_AUMID`：桌面端 AUMID（如 `OpenAI.Codex_2p2nqsd0c76g0!App`），**版本无关**，脚本重启桌面端时优先用它
 - `CODEX_APP_PROC`：进程匹配名（默认 Linux `ChatGPT` / Windows `ChatGPT.exe`）
+- `CODEX_REPOINT_RECONCILE_SEC`：兜底体检间隔，默认 600 秒（设 0 关闭）
+- `CODEX_REPOINT_COOLDOWN_SEC`：两次修复之间的冷却，默认 900 秒
+- `CODEX_REPOINT_NO_STARTUP`：设为 1 则守护启动时不做自检
 
 运行日志：`~/.codex/repoint-watch.log`
-自动备份：`~/.codex/backups/<时间戳>/`（每次写库前备份 state_5.sqlite + .codex-global-state.sqlite）
+自动备份：`~/.codex/backups/<时间戳>/`（每次写库前备份 state_5.sqlite + .codex-global-state.sqlite；
+补了 rollout 时额外留 `rollout-turn-context-orig.jsonl` 记录被改掉的旧 turn_context）
 
 ---
 
 ## 4. Linux 部署步骤（本机已完成，供其他 Linux 机器复现）
-
-**推荐一键安装**（幂等，可重复执行；细节与验证清单见《Linux方法清单.md》）：
-
-```bash
-cd ~/practical-tips        # 交付包目录
-bash linux/install.sh
-```
-
-以下为手动步骤（等价于 install.sh 所做的全部动作）：
 
 ```bash
 # 1) 放置脚本
@@ -154,21 +156,38 @@ codex-repoint --dry-run                # 应列出各会话健康度
 3. **cc-switch** 已安装（它负责切换，本方案负责善后）
 
 ### 5.2 一键安装
-把整个交付包文件夹（本机为 `~/practical-tips`）拷到 Windows 机器，然后：
+把整个 `codex-auto-switch` 文件夹拷到 Windows 机器，然后：
 
 ```powershell
-cd practical-tips\windows
+cd codex-auto-switch\windows
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 install.ps1 会依次：检查 Python → 复制脚本到 `%USERPROFILE%\.local\bin` →
-加入用户 PATH → 设置 remote-control 抑制环境变量 → 在「启动」文件夹创建
-pythonw 无窗口自启 → 立即启动守护并回显日志。
+加入用户 PATH → 设置 remote-control 抑制环境变量 → 记录桌面端路径与 AUMID →
+**注册计划任务 `CodexRepointWatch`（每 5 分钟重复触发）** →
+在「启动」文件夹创建 pythonw 无窗口自启（并重新启用被系统禁用过的启动项）→
+关掉换模型提示 → 立即启动守护并回显日志。
+
+> 为什么要**两个**自启：Windows 会把启动项记进
+> `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder`，
+> 被禁用后就是"文件还在、永不启动"（本机 2026-12-24 起就是这样静默失效的）。
+> 计划任务不受那个开关影响；启动文件夹负责开机立刻起，计划任务负责续命兜底。
+> 脚本自身有单实例锁，两者同时拉起也只会留下一个守护进程。
+
+> 注册计划任务用「重复触发」而非 `-AtLogOn`：非管理员注册 AtLogOn 触发器会报"拒绝访问"，
+> 重复触发不需要提权，代价是开机后最多 5 分钟才拉起（启动文件夹已覆盖这几分钟）。
+> 想立刻起：`Start-ScheduledTask -TaskName CodexRepointWatch`。
+
+> 任务计划程序里看到「上次运行结果 = `0x800710E0`」不用管：那是
+> `MultipleInstances=IgnoreNew` 的正常回执，意思是"上一实例还在跑，这次触发跳过"，
+> 恰好说明守护一直活着。
 
 ### 5.3 验证
 ```powershell
 # 守护日志（应看到"启动…监听"）
-Get-Content "$env:USERPROFILE\.codex\repoint-watch.log" -Tail 5
+# 注意 -Encoding UTF8：日志是 UTF-8，PowerShell 5.1 默认按本地代码页读会显示乱码
+Get-Content "$env:USERPROFILE\.codex\repoint-watch.log" -Tail 5 -Encoding UTF8
 
 # 手动预览（新开的终端里，PATH 已含 .local\bin）
 codex-repoint --dry-run
@@ -183,8 +202,8 @@ codex-repoint --dry-run
 | Codex 数据目录 | `~/.codex/` | `C:\Users\<你>\.codex\`（相同结构） |
 | 桌面端进程 | `ChatGPT`（pgrep -f） | `ChatGPT.exe`（tasklist）；不一致时用 `CODEX_APP_PROC` 覆盖 |
 | 关/开桌面端 | pkill / setsid | `taskkill /IM ChatGPT.exe /T /F` / DETACHED_PROCESS 启动 |
-| 桌面端路径 | `/usr/bin/chatgpt` | 自动探测 `%LOCALAPPDATA%\Programs\ChatGPT\ChatGPT.exe` 等；找不到时用 `CODEX_APP_BIN` 指定 |
-| 守护自启 | systemd 用户服务 | 启动文件夹 .lnk（pythonw 无窗口） |
+| 桌面端路径 | `/usr/bin/chatgpt` | 自动从 `Get-AppxPackage` 推导（记 `CODEX_APP_BIN` + 版本无关的 `CODEX_APP_AUMID`） |
+| 守护自启 | systemd 用户服务 | 计划任务（每 5 分钟续命）+ 启动文件夹 .lnk（开机即起），双保险 |
 | remote-control 抑制 | desktop 覆盖 + environment.d | 用户级环境变量（setx，install.ps1 已做） |
 | 文件锁 | fcntl.flock | msvcrt.locking（脚本内自动适配） |
 
@@ -207,12 +226,13 @@ cc-switch 切换 → 等 5~10 秒 → 直接用。旧对话自动重指到新平
 
 ### 手动命令（自动化的兜底）
 ```bash
-codex-repoint --dry-run                     # 预览：哪些会话坏了、会被指到哪
+codex-repoint --dry-run                     # 预览：哪些会话坏了、会被指到哪、要补几条 turn_context
 codex-repoint                               # 只修坏的（交互确认）
 codex-repoint --all                         # 全部会话强制统一到当前模型
 codex-repoint -m gpt-6.3-astra              # 指定目标模型
 codex-repoint -p openai -m gpt-6.3-astra --restart   # 额度恢复，切回 GPT 原生
 codex-repoint --no-validate                 # 离线环境跳过在线校验
+codex-repoint --no-rollout-patch            # 只改数据库、不碰会话 JSONL（排障用）
 ```
 
 切回 OpenAI 原生的前提：先在 cc-switch 切回 Official（恢复 auth.json 登录态），
@@ -229,17 +249,18 @@ tail -50 ~/.codex/repoint-watch.log
 ```
 
 ### 7.2 Codex 日志库查询（重连原因都在这）
-日志在 `~/.codex/logs_2.sqlite`（表 `logs`，ts 为毫秒 epoch）：
+日志在 `~/.codex/logs_2.sqlite`（表 `logs`，**`ts` 是秒级 epoch，不是毫秒**；
+另有 `ts_nanos` 字段）：
 
 ```bash
 python3 - <<'EOF'
 import sqlite3, datetime
 c = sqlite3.connect('/home/USERNAME/.codex/logs_2.sqlite')
-def t(ts): return datetime.datetime.fromtimestamp(ts/1000).strftime('%H:%M:%S')
+def t(ts): return datetime.datetime.fromtimestamp(ts).strftime('%H:%M:%S')
 # 最近的错误/警告
 for ts, lv, tg, b in c.execute(
     "select ts,level,target,feedback_log_body from logs "
-    "where level in ('ERROR','WARN') order by id desc limit 20"):
+    "where level in ('ERROR','WARN') order by ts desc limit 20"):
     print(t(ts), lv, tg.split('::')[-1], str(b)[-200:].replace('\n',' '))
 EOF
 ```
@@ -250,6 +271,8 @@ EOF
 | `503 No available channel for model X` | 会话钉的模型 X 在当前平台不存在 | `codex-repoint` |
 | `model_not_found` | 同上 | 同上 |
 | `stream disconnected - retrying (n/5)` | 上述错误的重试表现 | 同上 |
+| `Model not found: gpt-6.3-astra` / `Failed to run pre-sampling compact` | 0.180 的压缩读 rollout 里最后一条 `turn_context`，库里改了这里没改 | `codex-repoint --auto`（默认会补 rollout，见第 11 节） |
+| 日志里连"检测到供应商切换"都没有 | 守护根本没在跑（启动项被系统禁用） | 重跑 `install.ps1`，或 `Start-ScheduledTask -TaskName CodexRepointWatch` |
 | `failed to connect to Responses WebSocket` | provider 开了 websocket 但中转站不支持 | 确认 `codex doctor` 显示 `supports websockets false`；老版本用 `-c features.responses_websockets=false` |
 | `remote control requires ChatGPT authentication` 每秒刷 | 未登录 + Remote Control 开启 | 环境变量抑制（见第 3 节） |
 | cc-switch 日志 `401 认证失败…仍按第三方供应商的配置发出` | 切到官方但旧会话钉着第三方 | `codex-repoint -p openai -m <模型>` |
@@ -291,6 +314,15 @@ EOF
 5. **cc-switch 官方条目的凭证是收纳式管理**：切到第三方时 auth.json 被收进 `~/.cc-switch/codex_oauth_auth.json` / `codex-login-stash.json`，切回时自动恢复，**不是登录过期**。判断账号是否真失效看 refresh_token 刷新记录（文件 mtime + id_token 的 exp）。
 6. **上下文压缩**：从大上下文模型切到小的，恢复会话时可能出现 `context compacted`，内容仍在只是被摘要，属正常。
 7. `dropping turn-scoped item for unknown turn id` 日志是 UI 投影层噪音，不影响 rollout 原始数据。
+8. **Store 版路径带版本号**：`CODEX_APP_BIN` 一旦指向 `WindowsApps\OpenAI.Codex_<版本>_x64__...`，
+   应用升级后就找不到可执行文件，重启桌面端会静默失败。所以脚本优先用 AUMID
+   （`shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App` 启动），`install.ps1` 每次都会重算这两个值。
+9. **0.180 起 rollout 里的 `turn_context` 也会被读**：只改库能"打开对话"，但一压缩就报
+   `Model not found`。详见第 11 节。
+10. **启动项会被 Windows 悄悄禁用**（用户在"设置 → 应用 → 启动"里关过、或系统判定异常）：
+    文件还在、日志却停在几天前，就是这个原因。查法：
+    `(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder)."codex-repoint-watch.lnk"`
+    首字节 `3` = 禁用，`2` = 启用。
 
 ---
 
@@ -300,7 +332,9 @@ EOF
   `.codex-global-state.sqlite`（含 -wal/-shm），关桌面端后整组拷回即可。
 - **停自动化（不删）**：
   - Linux：`systemctl --user disable --now codex-repoint-watch`
-  - Windows：`windows\uninstall.ps1`
+  - Windows：`windows\uninstall.ps1`（会注销 `CodexRepointWatch` 计划任务 + 删除启动文件夹快捷方式）
+- 只停计划任务、保留启动文件夹：
+  `Unregister-ScheduledTask -TaskName CodexRepointWatch -Confirm:$false`
 - **恢复 remote-control 循环抑制**：
   - Linux：删 `~/.local/share/applications/chatgpt.desktop` 与
     `~/.config/environment.d/99-codex-remote-control.conf`
@@ -313,7 +347,8 @@ EOF
 - `config.toml` 与 cc-switch 数据库中的 API key 均为**明文**。本次排查中
   coderapi.vip 与百炼两把 key 已多次出现在终端输出/日志中，**建议尽快轮换**。
 - 备份目录 `~/.codex/backups/` 会随切换累积（每次约 33MB），可定期清理旧的。
-- 脚本只 UPDATE `threads` 表与「最近使用」设置，从不 DELETE 会话；
+- 脚本只 UPDATE `threads` 表、「最近使用」设置，以及会话 JSONL 的最后一条 `turn_context`
+  （等长就地改写，旧值留档在备份目录），**从不 DELETE 会话**；
   任何会话消失都可用 7.2 的日志查询核实（`thread/delete` RPC 记录）。
 
 ---
@@ -328,3 +363,100 @@ EOF
 | 20:09 | 守护服务上线（systemd），无操作/修复两条路径实测通过 |
 | 20:17 | **真实场景自动触发**：切百炼 → 6 秒内 22 个会话自动重指 `deepseek-v4.1-flash-1017` |
 | 20:19 | 百炼平台 `qwen3.8-flash` 端到端验证通过（含 xhigh 档位） |
+
+---
+
+## 11. 0.180 回归事故：改完库还是不能继续（2026-12-30）
+
+### 11.1 现象
+本方案 12-20 上线后一直正常，12-30 又"失效"了：
+- 在 cc-switch 切到阿里百炼 `qwen4-max`，`config.toml` 已更新；
+- 旧会话打开后一发消息就报 **`Model not found: gpt-6.3-astra`**，或
+  **`Failed to run pre-sampling compact`**；
+- `repoint-watch.log` 的最后一条记录停在 **12-24 10:54**——守护已经 6 天没运行过。
+
+两个独立问题叠在一起，任一没修好都会复发。
+
+### 11.2 根因一：0.180 起压缩请求读 rollout 里的 `turn_context`
+Codex 0.180 的 **pre-sampling compact**（发消息前先压缩上下文）不再只信数据库，
+它会从会话 JSONL（`~/.codex/sessions/**/rollout-*.jsonl`）里
+**最后一条 `turn_context`** 取 `model` / `model_provider`。
+
+于是出现了"能打开、能看到历史、一发消息就炸"的怪现象：
+`state_5.sqlite` 已重指到 `custom/qwen4-max`，但 JSONL 最后那条 `turn_context`
+还钉着 `gpt-6.3-astra`，压缩请求就拿旧模型去问新平台。
+
+**对照实验**（全程在 `%LOCALAPPDATA%\Temp\opencode\codexhome-test-*` 副本上做，
+不碰真实数据，用 `codex exec resume <id>` 复现）：
+
+| 操作 | 结果 |
+|---|---|
+| 只改 `state_5.sqlite` | 压缩失败，报 `Model not found: gpt-6.3-astra` |
+| 只改 JSONL 最后一条 `turn_context` | 压缩成功，`turn_usage_record model=qwen4-max`，正常出话 |
+
+结论：两处都要改。
+
+**实现要点（`codex-repoint` 新增部分）：**
+- `plan_rollout_patch()`：从 threads 表读到 `rollout_path`，逐行扫描找到最后一条
+  `turn_context`，只改它的 `model`（`effort` 若超出新模型支持范围则一并降级），
+  **历史消息、工具调用、附件一个字节都不动**；
+- 优先**等长改写**：新值短于旧值时用行尾空格补齐，文件总字节数不变
+  ——这样 `thread_history_1.sqlite` 里的字节游标仍然有效，不用重建投影。
+  实测：997 行、2 412 571 字节，改完字节数不变、每行仍是合法 JSON；
+- 实在等长不了（新值更长，例如 `gpt-6.3-astra` → `ccs-pfea2e3/qwen4-max`，+12 字节）才
+  把该会话的 `thread_history_projection_state` 游标**归零**，让 Codex 自己重建投影；
+- 旧值写进备份目录的 `rollout-turn-context-orig.jsonl`，可逐条回退；
+- 落盘走「临时文件 + `os.replace` 原子替换」：要么是旧内容、要么是新内容，
+  不会因为写到一半失败把整条会话日志写坏（rollout 是唯一的历史底本）；
+- `--no-rollout-patch` 可关闭（排障时用，只改库）。
+
+### 11.3 根因二：启动项被 Windows 悄悄禁用
+启动文件夹里的 `codex-repoint-watch.lnk` **文件还在**，但
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder`
+里这项记录的首字节是 `3`（=已禁用），所以开机根本不执行。
+没有报错、没有任何提示，只有日志时间戳停在原地。
+
+**为什么会被禁用**：用户在"设置 → 应用 → 启动"里关过、任务管理器里禁用过，
+或系统把启动失败的应用自动拉黑。
+
+**修法（`install.ps1` 已改）：**
+1. 注册计划任务 `CodexRepointWatch`：**每 5 分钟重复触发**，Python 以 pythonw 无窗口运行，
+   `MultipleInstances=IgnoreNew` 防重入，`StartWhenAvailable` 补跑错过的触发；
+   计划任务**不受启动文件夹那个开关影响**；
+2. 启动文件夹快捷方式保留（开机后立刻起，不用等最多 5 分钟）；
+3. 安装时检查 `StartupApproved`，发现被禁用就写回 `02 00 00 ...` 重新启用；
+4. 守护自身加**启动自检**（`CODEX_REPOINT_NO_STARTUP=1` 可关）和
+   **每 10 分钟兜底体检**（`CODEX_REPOINT_RECONCILE_SEC`，默认 600 秒；
+   两次修复间有 900 秒冷却 `CODEX_REPOINT_COOLDOWN_SEC`）。
+   即使某次切换漏了，最多 10 分钟也会被体检捞回来，不用等下次切供应商。
+
+> 非管理员坑：`Register-ScheduledTask -AtLogOn` 会报"拒绝访问"，
+> `-AtLogOn -User yj` 还会报"参数错误 (7,20):UserId:yj"（要写 `域\用户` 或省略）。
+> 所以这里只用重复触发，不需要提权。
+
+### 11.4 本次执行记录
+
+| 时间 | 事件 |
+|---|---|
+| 13:00 前后 | 定位守护已停 6 天；`StartupApproved` 首字节 `3` 证实启动项被禁用 |
+| 13:05 | 副本实验确认 0.180 压缩读 JSONL 最后一条 `turn_context` |
+| 13:07 | 首次全量修复：备份 `backups/20261230-130703`，重指 27 个会话、2 处最近使用、补 13 条 `turn_context` |
+| 13:08 | `codex features enable suppress_model_change_announcements` |
+| 13:10 | 重跑 `install.ps1`：计划任务 `CodexRepointWatch` 注册成功并运行；启动自检又捞到 1 个漏网会话（`01a29721-d820`） |
+| 13:11 | `--dry-run` 复查：0 个会话、0 条 `turn_context` 待修；`logs_2.sqlite` 里 `Model not found` 最后一条停在 12:54（修复前） |
+| 13:22 | 守护升级到"补 patch 用原子写 + 冷却期记日志"版本并重启 |
+| 21:32 | 定时体检真实触发：`所有会话均健康，无需处理（未触碰桌面端）`，全程无异常、无退出码非 0 |
+
+### 11.5 下次再"失效"时的 3 步自查
+```powershell
+# 1) 守护活着吗？（应有一条 Running）
+Get-ScheduledTask -TaskName CodexRepointWatch | Select TaskName,State
+Get-Content "$env:USERPROFILE\.codex\repoint-watch.log" -Tail 20 -Encoding UTF8
+
+# 2) 会话和 rollout 都干净吗？（应显示 0 个会话、0 条 turn_context）
+codex-repoint --dry-run --auto
+
+# 3) 桌面端到底报了什么？
+#    查 logs_2.sqlite 里最近的 ERROR，看是 Model not found 还是 401/503
+```
+若第 1 步发现任务不存在或被禁用，直接重跑 `windows\install.ps1`（幂等，可反复执行）。
