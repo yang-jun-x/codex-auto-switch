@@ -2,8 +2,8 @@
 
 > 解决问题：Codex 桌面端"一直重连"、切换供应商后旧对话无法继续（含 0.180 新引入的压缩失败）。
 > 适用环境：Linux（本机已部署完毕）+ Windows（按本文第 5 节部署）。
-> 最后更新：2026-12-30 · 全部结论均经过实机验证
-> 本次新增：**第 11 节 0.180 回归事故**（只改库不够、启动项被系统禁用两处坑）
+> 最后更新：2027-01-02 · 全部结论均经过实机验证
+> 本次新增：**第 12 节 上游 cc-switch bug #10688**（统一会话历史迁移只改 provider 不改 model）
 
 ---
 
@@ -333,6 +333,10 @@ EOF
     文件还在、日志却停在几天前，就是这个原因。查法：
     `(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder)."codex-repoint-watch.lnk"`
     首字节 `3` = 禁用，`2` = 启用。
+11. **cc-switch「统一 Codex 会话历史」迁移只改 provider 不改 model**（上游 bug
+    [#10688](https://github.com/farion1231/cc-switch/issues/10688)，三端通用，Linux 版同样触发）：
+    切第三方后旧会话仍发 `gpt-*` 模型名报 invalid_request_error。本方案 repoint
+    两颗钉子一起改，天然免疫；修复 PR #10689 截至 2027-01-02 未合并。详见第 12 节。
 
 ---
 
@@ -377,6 +381,7 @@ EOF
 | 2027-01-02 21:37 | **发现分叉盲区**：多智能体分叉会话不在 threads 表，钉着 gpt-6.2-sol → `Failed to run pre-sampling compact` |
 | 2027-01-02 21:56 | 隔离实验验证：补 threads 行被 0.180 校验拒绝；追加 turn_context 通过真实代码路径压测 → 生产修复 2 个分叉并回验 |
 | 2027-01-02 22:05 | Linux 侧分叉修复与上游 12-30 rollout 补丁方案合流（rebase），统一采用「就地等长改写最后一条 turn_context」实现 |
+| 2027-01-02 22:30 | 调研确认上游 cc-switch bug #10688（统一会话历史迁移不改线程级 model，三端通用），修复 PR #10689 未合并；已记录第 12 节及规避方法 |
 
 ---
 
@@ -474,3 +479,80 @@ codex-repoint --dry-run --auto
 #    查 logs_2.sqlite 里最近的 ERROR，看是 Model not found 还是 401/503
 ```
 若第 1 步发现任务不存在或被禁用，直接重跑 `windows\install.ps1`（幂等，可反复执行）。
+
+---
+
+## 12. 上游 cc-switch bug：统一会话历史迁移不改线程级 model（2027-01-02）
+
+### 12.1 现象与复现步骤
+
+上游 Issue：[farion1231/cc-switch#10688](https://github.com/farion1231/cc-switch/issues/10688)。
+报告环境为 **macOS + CC Switch 4.0.56**，但根因在三端共用的 Rust 后端
+（`src-tauri/src/codex_history_migration.rs`），**Linux / Windows 版本同样会触发**，与操作系统无关。
+
+Issue 原文的复现步骤：
+
+1. 在 Codex 使用官方订阅，创建若干会话（线程级模型为 `gpt-6.2-sol`）；
+2. 在 cc-switch 开启「统一 Codex 会话历史」，并勾选「迁入既有官方会话」；
+3. 用 cc-switch 切到第三方供应商（如 DeepSeek）；
+4. 回到旧会话发送任意消息；
+5. 报错（invalid_request_error）：
+   `The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed gpt-6.2-sol.`
+
+期望行为：迁移后旧会话跟随切换，用当前供应商的默认模型继续对话。
+实际行为：旧会话把 OpenAI 的模型名原样发给第三方后端，直接续聊失败。
+
+### 12.2 根因
+
+迁移函数 `migrate_codex_state_db_provider_bucket_to` 只执行了：
+
+```sql
+UPDATE threads SET model_provider = ? WHERE model_provider IN (...)
+```
+
+即只把 `threads.model_provider` 从 `openai` 改成 `custom`，**没有同步处理
+`threads.model` 列**。这正是本文第 1 节「两颗钉子」问题的变体：cc-switch
+自己的迁移只拔了 provider 这颗钉子，model 那颗还钉在旧平台上。
+
+> 与本仓库第 11 节的区别：#10688 是 **cc-switch 迁移逻辑**漏改数据库的 model 列；
+> 第 11 节是 **Codex 0.180** 额外去读 rollout JSONL 里的 `turn_context`。
+> 两者都会造成"切了供应商、旧会话仍用旧模型"，但病灶不同。
+
+### 12.3 上游修复方案
+
+修复 PR：[farion1231/cc-switch#10689](https://github.com/farion1231/cc-switch/pull/10689)
+（`fix(codex): reset thread model when unifying official history`）：
+
+- 在官方会话迁入统一桶（`maybe_migrate_codex_official_history_to_unified_bucket`）时，
+  把迁移行的线程级 `model` 一并置为 `NULL`；
+- Codex 续聊时回落到**当前供应商的默认模型**；
+- 第三方桶之间互迁的路径保持原样，不动模型名。
+
+截至 2027-01-02 该 PR 仍为 open 状态，尚未合并进 release。
+
+### 12.4 对本仓库用户的规避方法
+
+装了本方案的用户**不受此 bug 影响**——`codex-repoint` 本来就是两颗钉子一起改：
+
+- 守护进程检测到切换后自动执行 `codex-repoint --auto`，把 `threads.model` 与
+  `model_provider` 一起 UPDATE 成新平台真实存在的模型（比上游"置 NULL 回落默认"
+  更进一步：直接重指到 config.toml 里的目标模型），并同步补 rollout 的 `turn_context`；
+- 手动兜底：`codex-repoint --all`，或按《Linux方法清单》§5.4 单条 UPDATE。
+
+**没装本方案**、又踩到该 bug 的临时手工修法（Linux，务必先关 Codex 桌面端）：
+
+```bash
+python3 - <<'EOF'
+import sqlite3, os
+c = sqlite3.connect(os.path.expanduser('~/.codex/state_5.sqlite'))
+# 先看清楚哪些会话钉着 gpt-* 旧模型
+for r in c.execute("select id,model_provider,model from threads where model like 'gpt-%'"):
+    print(r)
+# 确认后统一重指到当前供应商的模型（示例：custom / deepseek-v4-pro）
+c.execute("update threads set model_provider='custom', model='deepseek-v4-pro' where model like 'gpt-%'")
+c.commit()
+EOF
+```
+
+注意：Codex ≥0.180 只改库还不够，长会话一压缩仍会报 `Model not found`
+（rollout 里最后一条 `turn_context` 也钉着旧模型），完整修法见第 11 节。

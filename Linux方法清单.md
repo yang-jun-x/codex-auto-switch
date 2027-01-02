@@ -200,6 +200,7 @@ tail -f ~/.codex/repoint-watch.log               # 业务日志（推荐）
 | 守护没反应 | `systemctl --user status codex-repoint-watch` | `restart`；看 journalctl |
 | 日志显示"拉取模型列表失败" | 手动 curl 该平台 `/models`（UA 必须 curl 风格） | 平台侧问题或 key 失效；重指仍按 provider 匹配执行 |
 | 修复后某会话仍报错 | 单独查该会话钉子：§5.4 | 手动 UPDATE 或 `codex-repoint --all` |
+| 切供应商后旧会话报 `but you passed gpt-*` / invalid_request_error | cc-switch「统一会话历史」迁移只改 provider 不改 model（上游 [#10688](https://github.com/farion1231/cc-switch/issues/10688)，三端通用，Linux 版同样触发） | `codex-repoint --all`；未装守护时按 §5.4 手动 UPDATE，详见主文档 §12 |
 | 桌面端起不来 | `echo $DISPLAY`；`loginctl` | service 里 DISPLAY/DBUS 与实际会话对齐 |
 | 桌面端被意外关闭 | repoint 只在"确需写库"时才关 App | 看日志确认触发原因；`stop` 服务临时规避 |
 
@@ -224,6 +225,7 @@ EOF
 | 日志特征 | 含义 |
 |---|---|
 | `503 No available channel for model X` | X 在当前平台无渠道（钉子会话） |
+| `The supported API model names are ..., but you passed gpt-*` | 旧 OpenAI 模型名被发给第三方平台（钉子会话 / cc-switch 上游 #10688 迁移 bug，见 §5.2 与主文档 §12） |
 | `model_not_found` | 同上 |
 | `stream disconnected - retrying (n/5)` | 上述错误的重试表现，即"重连" |
 | `Unknown model X is used` + `Failed to run pre-sampling compact` | 分叉会话（多智能体 agent thread）钉着失效模型——其钉子不在 threads 表而在 rollout 末尾 turn_context，新版 repoint 已自动覆盖 |
