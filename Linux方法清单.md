@@ -226,6 +226,7 @@ EOF
 | `503 No available channel for model X` | X 在当前平台无渠道（钉子会话） |
 | `model_not_found` | 同上 |
 | `stream disconnected - retrying (n/5)` | 上述错误的重试表现，即"重连" |
+| `Unknown model X is used` + `Failed to run pre-sampling compact` | 分叉会话（多智能体 agent thread）钉着失效模型——其钉子不在 threads 表而在 rollout 末尾 turn_context，新版 repoint 已自动覆盖 |
 | `failed to connect to Responses WebSocket` | provider 误开 websocket；`codex doctor` 应显示 `supports websockets false` |
 | `remote control requires ChatGPT authentication` 每秒刷 | 未登录 + Remote Control；环境变量抑制（§2 步骤④） |
 | cc-switch 流水里 `401 认证失败…仍按第三方供应商的配置发出` | 切到官方但旧会话钉着第三方 → `codex-repoint -p openai -m <模型>` |

@@ -19,9 +19,19 @@ Codex 把 **model + model_provider 钉死在每个会话上**，存储在：
 
 | 场景 | 结果 |
 |---|---|
-| 旧会话钉的模型在新平台不存在 | `503 No available channel` / `model_not_found` → Codex 重试 5 次 → 界面一直重连 |
-| 旧会话钉的 provider 是 `openai` 但本机未登录/额度用完 | `401` → 同样重连 |
+| 旧会话钉的模型在新平台不存在 | `503 No available channel` / `model_not_found` → Codex 重试 5 次 → 界面**一直重连** |
+| provider 钉在 `openai` 但本机未登录/额度用完 | `401` → 同样重连 |
+| **分叉会话**（0.180+ 多智能体 agent thread）钉着旧模型 | `Unknown model X` → 预采样压缩重试 5 次 → `Failed to run pre-sampling compact` → 发消息即报错 |
 | 附带问题：桌面端未登录时 Remote Control 每秒重连 | 日志刷屏 `remote control requires ChatGPT authentication` |
+
+**分叉会话盲区（2027-01-02 实战发现）**：Codex 0.180 的多智能体/续写会话会产生
+`rollout-<时间>-<父ID>_<子ID>.jsonl` 双 ID 文件。子线程在 `threads` 表**没有行**，
+其模型钉子记录在 rollout 文件内最后一条 `turn_context` 里——只改数据库覆盖不到它。
+`codex-repoint` 已支持（与上游 12-30 的 rollout 补丁方案统一）：修补**每个**受影响
+会话 rollout 里最后一条 `turn_context` 的 model/effort——优先等长改写（行尾补空格，
+字节数不变，历史投影游标继续有效），变长时才整文件重写并归零该会话投影游标；
+原子写 + 旧值留档，可用 `--no-rollout-patch` 关闭。分叉文件即父会话的 rollout，
+随父会话一并覆盖（详见第 11 节）。
 
 **重要事实（实测验证）：**
 - 对话历史 100% 存在本地（`~/.codex/sessions/**/*.jsonl` + `thread_history_1.sqlite`），与平台无关。改 threads 表重指模型后，**上下文、工作目录、附件全部保留**，可直接继续干活。
@@ -363,6 +373,10 @@ EOF
 | 20:09 | 守护服务上线（systemd），无操作/修复两条路径实测通过 |
 | 20:17 | **真实场景自动触发**：切百炼 → 6 秒内 22 个会话自动重指 `deepseek-v4.1-flash-1017` |
 | 20:19 | 百炼平台 `qwen3.8-flash` 端到端验证通过（含 xhigh 档位） |
+| 2027-01-02 21:32 | 真实切换（原生 gpt-6.2-sol → 百炼）：守护 2 秒重指 35 个会话 |
+| 2027-01-02 21:37 | **发现分叉盲区**：多智能体分叉会话不在 threads 表，钉着 gpt-6.2-sol → `Failed to run pre-sampling compact` |
+| 2027-01-02 21:56 | 隔离实验验证：补 threads 行被 0.180 校验拒绝；追加 turn_context 通过真实代码路径压测 → 生产修复 2 个分叉并回验 |
+| 2027-01-02 22:05 | Linux 侧分叉修复与上游 12-30 rollout 补丁方案合流（rebase），统一采用「就地等长改写最后一条 turn_context」实现 |
 
 ---
 
